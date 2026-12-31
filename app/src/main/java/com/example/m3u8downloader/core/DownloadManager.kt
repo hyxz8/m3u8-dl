@@ -1,6 +1,7 @@
 package com.example.m3u8downloader.core
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -40,8 +41,11 @@ class DownloadManager(
         listener.onTaskUpdate(task)
 
         scope.launch {
-            semaphore.withPermit {
+            semaphore.acquire()
+            try {
                 runTask(task)
+            } finally {
+                semaphore.release()
             }
         }
         return task
@@ -229,9 +233,8 @@ class DownloadManager(
      */
     private fun runFfmpeg(args: List<String>): Boolean {
         return try {
-            val rc = com.arthenica.ffmpegkit.FFmpegKit.execute(
-                arrayOf("-y", "-loglevel", "error", *args.toTypedArray())
-            )
+            val cmd = arrayOf("-y", "-loglevel", "error") + args.toTypedArray()
+            val rc = com.arthenica.ffmpegkit.FFmpegKit.execute(cmd)
             rc.returnCode.value == com.arthenica.ffmpegkit.ReturnCode.SUCCESS
         } catch (e: Throwable) {
             false
