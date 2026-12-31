@@ -129,7 +129,8 @@ class DownloadManager(
             cleanup(workDir)
 
         } catch (e: Exception) {
-            fail(task, "出错: ${e.message ?: "未知错误"}")
+            val reason = buildErrorMessage(e)
+            fail(task, "出错: $reason")
             cleanup(workDir)
         }
     }
@@ -196,6 +197,11 @@ class DownloadManager(
         conn.setRequestProperty("User-Agent", USER_AGENT)
         conn.setRequestProperty("Accept", "*/*")
         conn.instanceFollowRedirects = true
+        // 检查状态码，非 2xx 直接抛出明确异常，避免后续 inputStream 抛空信息异常
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            throw java.io.IOException("HTTP $code ${conn.responseMessage}")
+        }
         return conn
     }
 
@@ -258,6 +264,18 @@ class DownloadManager(
         try {
             workDir.deleteRecursively()
         } catch (_: Exception) {
+        }
+    }
+
+    /** 拼装人类可读的错误信息，覆盖 message 为 null 的 IO 异常 */
+    private fun buildErrorMessage(e: Exception): String {
+        return when (e) {
+            is java.io.FileNotFoundException -> "找不到文件或地址无效（404）"
+            is java.net.SocketTimeoutException -> "连接超时"
+            is java.net.UnknownHostException -> "域名解析失败，请检查网络"
+            is java.net.ConnectException -> "连接被拒绝"
+            is java.net.SocketException -> "网络连接中断: ${e.message ?: "未知"}"
+            else -> e.message ?: e.javaClass.simpleName
         }
     }
 
