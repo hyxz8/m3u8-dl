@@ -1,16 +1,28 @@
 package com.example.m3u8downloader.core
 
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegSession
+import com.arthenica.ffmpegkit.FFmpegSessionCompleteCallback
+import com.arthenica.ffmpegkit.LogCallback
+import com.arthenica.ffmpegkit.ReturnCode
+import com.arthenica.ffmpegkit.Statistics
+import com.arthenica.ffmpegkit.StatisticsCallback
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.delay
 
 /**
- * 下载管理器：负责多任务队列调度与单一任务的实际下载流程。
- * 使用协程 + 轻量级信号量实现同时下载多个链接（默认并发 2），
- * 每个任务内部：拉取 m3u8 -> 下载全部分片 -> 调 ffmpeg 合并 mp4。
+ * 下载管理器（ffmpeg 直连版）。
+ *
+ * 核心思路：不手动解析/下载分片，而是把一个真实的网络 m3u8 地址
+ * 直接交给 ffmpeg-kit 处理。ffmpeg 内置完整的 HLS 支持，能自动：
+ *   - 处理 master playlist（多码率）→ 自动选流
+ *   - 处理相对路径 / 跨域分片
+ *   - 处理 AES-128 / SAMPLE-AES 加密（自动拉 key、解密）
+ *   - 处理 http/https 重定向与防盗链（配合 User-Agent / Referer）
+ * 因此对形形色色的 m3u8 都通用，无需针对单一链接写逻辑。
  */
 class DownloadManager(
     private val listener: TaskListener,
@@ -19,24 +31,19 @@ class DownloadManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val semaphore = Semaphore(concurrency)
 
-    // 任务注册表，供取消查询等使用
-    private val tasks = mutableMapOf<Long, DownloadTask>()
     private val cancelFlags = mutableMapOf<Long, AtomicBoolean>()
+    private val sessions = mutableMapOf<Long, FFmpegSession>()
 
     companion object {
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
 
-        /** 生成新任务 id */
         fun newId() = System.currentTimeMillis()
     }
 
-    /**
-     * 提交一个下载任务，立即返回。真正的下载在后台协程里执行。
-     */
+    /** 提交任务，立即返回；下载在后台协程执行 */
     fun submit(url: String, fileName: String, saveDir: String): DownloadTask {
         val task = DownloadTask(newId(), url, fileName, saveDir)
-        tasks[task.id] = task
         cancelFlags[task.id] = AtomicBoolean(false)
         listener.onTaskUpdate(task)
 
@@ -51,229 +58,196 @@ class DownloadManager(
         return task
     }
 
-    /** 取消指定任务（尽力而为：停止后续分片与合并） */
+    /** 取消任务（调用 ffmpeg 的 cancel 中断当前会话） */
     fun cancel(id: Long) {
         cancelFlags[id]?.set(true)
+        sessions[id]?.let { FFmpegKit.cancel(it.sessionId) }
     }
 
-    /** 释放全部资源 */
     fun destroy() {
         cancelFlags.values.forEach { it.set(true) }
+        sessions.values.forEach { FFmpegKit.cancel(it.sessionId) }
         scope.cancel()
     }
 
     /**
-     * 单个任务的完整流程。
+     * 单个任务流程：校验目录 → ffmpeg 直连下载 → 完成/失败。
+     * 由 StatisticsCallback 回调解析进度。
      */
     private suspend fun runTask(task: DownloadTask) = withContext(Dispatchers.IO) {
         val cancel = cancelFlags[task.id] ?: return@withContext
-        val workDir = File(task.saveDir, ".tmp_${task.id}")
+
         try {
-            // 1. 校验保存目录
             if (!ensureSaveDir(task.saveDir)) {
                 fail(task, "保存目录不可用")
                 return@withContext
             }
 
-            update(task, DownloadTask.Status.DOWNLOADING, 0, "解析 m3u8…")
+            update(task, DownloadTask.Status.DOWNLOADING, 0, "准备下载…")
 
-            // 2. 拉取并解析 m3u8（含 master 递归）
-            val segments = try {
-                fetchAndResolveSegments(task.url, workDir, cancel)
-            } catch (e: Exception) {
-                fail(task, "拉取播放列表失败: ${buildErrorMessage(e)}")
-                cleanup(workDir)
-                return@withContext
-            }
-            if (cancel.get()) {
-                fail(task, "已取消")
-                return@withContext
-            }
-            if (segments.isEmpty()) {
-                fail(task, "解析不到有效的视频分片")
-                return@withContext
-            }
-
-            // 3. 逐个下载分片
-            val total = segments.size
-            var downloadedBytes = 0L
-            val startTime = System.currentTimeMillis()
-
-            val localSegments = mutableListOf<String>()
-            for ((index, url) in segments.withIndex()) {
-                if (cancel.get()) {
-                    fail(task, "已取消")
-                    return@withContext
-                }
-                val outFile = File(workDir, "seg_${index.toString().padStart(5, '0')}.ts")
-                val bytes = try {
-                    downloadSegment(url, outFile, task.url)
-                } catch (e: Exception) {
-                    fail(task, "下载分片 ${index + 1}/$total 失败: ${buildErrorMessage(e)}")
-                    cleanup(workDir)
-                    return@withContext
-                }
-                downloadedBytes += bytes
-
-                val pct = ((index + 1) * 100 / total).coerceAtMost(100)
-                val elapsed = (System.currentTimeMillis() - startTime).coerceAtLeast(1)
-                val speed = formatSpeed(downloadedBytes, elapsed)
-                update(task, DownloadTask.Status.DOWNLOADING, pct, "已下载 ${index + 1}/$total", speed)
-
-                localSegments.add(outFile.absolutePath)
-            }
-
-            // 4. ffmpeg 合并
-            if (cancel.get()) {
-                fail(task, "已取消")
-                return@withContext
-            }
-            update(task, DownloadTask.Status.MERGING, 99, "合并 mp4…")
+            // 先请求一次 m3u8 估算总时长，用于进度百分比
+            val totalSec = estimateDuration(task.url)
 
             val output = File(task.saveDir, task.fileName)
-            val merged = mergeToMp4(localSegments, output.absolutePath)
-            if (!merged) {
-                fail(task, "合并失败")
+
+            val cmd = buildCommand(task.url, output.absolutePath)
+
+            // 记录本次会话，供取消
+            val session = FFmpegKit.executeAsync(
+                cmd,
+                // 完成回调
+                object : FFmpegSessionCompleteCallback {
+                    override fun apply(session: FFmpegSession) { /* 轮询 awaitSession 处理 */ }
+                },
+                // 日志回调（收集，供失败时展示）
+                object : LogCallback {
+                    override fun apply(log: com.arthenica.ffmpegkit.Log) { /* 可选 */ }
+                },
+                // 进度统计回调
+                object : StatisticsCallback {
+                    override fun apply(stats: Statistics) {
+                        onProgress(task, stats, totalSec)
+                    }
+                }
+            )
+            sessions[task.id] = session
+
+            // 同步等待完成（用轮询，因为 FFmpegSession 未暴露可挂起的 await；这里用 runBlocking 语义包裹）
+            val rc = awaitSession(session, cancel)
+
+            sessions.remove(task.id)
+
+            if (cancel.get()) {
+                fail(task, "已取消")
+                return@withContext
+            }
+
+            if (!ReturnCode.isSuccess(rc)) {
+                val log = session.output
+                    ?.takeLast(1500)
+                    ?: "无日志"
+                fail(task, "下载失败（退出码 $rc）\n$log")
+                return@withContext
+            }
+
+            // 校验输出存在且非空
+            if (!output.exists() || output.length() == 0L) {
+                fail(task, "下载失败：输出文件为空")
                 return@withContext
             }
 
             update(task, DownloadTask.Status.SUCCESS, 100, "完成", "—")
-            cleanup(workDir)
-
         } catch (e: Exception) {
-            val reason = buildErrorMessage(e)
-            fail(task, "出错: $reason")
-            cleanup(workDir)
+            fail(task, "出错: ${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    /** 轮流等待 ffmpeg 会话结束（可被取消） */
+    private suspend fun awaitSession(session: FFmpegSession, cancel: AtomicBoolean): ReturnCode {
+        while (true) {
+            val rc = session.returnCode
+            if (rc != null) return rc
+            if (cancel.get()) {
+                FFmpegKit.cancel(session.sessionId)
+            }
+            delay(100)
+        }
+    }
+
+    /** 组装 ffmpeg 命令：流复制到 mp4，加 faststart 使播放器秒开 */
+    private fun buildCommand(url: String, output: String): String {
+        val headers = "User-Agent: $USER_AGENT\r\nReferer: $url\r\n"
+        // -y 覆盖；-c copy 不重新编码（快）；-bsf:a aac_adtstoasc 修复部分 AAC 音频头
+        // -movflags +faststart 把 moov 移到文件头
+        // -headers 注入 UA/Referer，适配普通防盗链源
+        return listOf(
+            "-y",
+            "-headers", headers,
+            "-i", url,
+            "-c", "copy",
+            "-bsf:a", "aac_adtstoasc",
+            "-movflags", "+faststart",
+            "-loglevel", "info",
+            output
+        ).joinToString(" ") { quoteArg(it) }
+    }
+
+    /** 解析 ffmpeg statistics 回调，换算进度与速度 */
+    private fun onProgress(task: DownloadTask, stats: Statistics, totalSec: Double) {
+        val timeMs = stats.time // 已处理时长，单位毫秒（double）
+        val pct = if (totalSec > 0) {
+            ((timeMs / 1000.0 / totalSec) * 100).toInt().coerceIn(0, 99)
+        } else {
+            0
+        }
+        val speedBits = stats.bitrate // 单位 bit/s（double）
+        val speed = if (speedBits > 0) formatBitrate(speedBits.toLong()) else ""
+        val msg = if (totalSec > 0) "$pct%" else "下载中"
+        update(task, DownloadTask.Status.DOWNLOADING, pct, msg, speed)
     }
 
     /**
-     * 拉取 m3u8 文本；若是 master playlist 则递归选最优二级地址再解析。
-     * @return 最终的分片完整地址列表
+     * 估算视频总时长：请求 m3u8，累加 #EXTINF 时长。
+     * master playlist 会递归取第一个/最优二级地址。
+     * 失败返回 0（此时进度条显示为不确定）。
      */
-    private fun fetchAndResolveSegments(
-        url: String,
-        workDir: File,
-        cancel: AtomicBoolean
-    ): List<String> {
-        var currentUrl = url
-        var depth = 0
-        while (depth < 3) { // 最多往下追两级，防空指针/循环
-            depth++
-            val text = fetchText(currentUrl, url)
-            if (cancel.get()) return emptyList()
-            val parsed = M3u8Parser.parse(text, currentUrl)
-            if (parsed.segmentUrls.isNotEmpty() &&
-                parsed.keyUrl == null &&
-                parsed.segmentUrls.size == 1 &&
-                parsed.segmentUrls[0].endsWith(".m3u8")
-            ) {
-                // 是 master 选中的二级 m3u8，继续解析
-                currentUrl = parsed.segmentUrls[0]
-                continue
+    private fun estimateDuration(url: String): Double {
+        return try {
+            var currentUrl = url
+            var depth = 0
+            while (depth < 3) {
+                depth++
+                val text = fetchText(currentUrl)
+                if (text.contains("#EXT-X-STREAM-INF")) {
+                    // master：取第一条二级地址继续
+                    val sub = text.lines()
+                        .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                        ?.let { java.net.URI(currentUrl).resolve(it).toString() }
+                        ?: return 0.0
+                    currentUrl = sub
+                    continue
+                }
+                return sumDurations(text)
             }
-            return parsed.segmentUrls
+            0.0
+        } catch (e: Exception) {
+            0.0
         }
-        return emptyList()
     }
 
-    /** GET 请求并返回文本，带常见浏览器 headers */
-    private fun fetchText(url: String, referer: String): String {
-        val conn = open(url, referer)
+    /** 累加 m3u8 里所有 #EXTINF 的时长（秒） */
+    private fun sumDurations(text: String): Double {
+        var total = 0.0
+        for (line in text.lines()) {
+            val t = line.trim()
+            if (t.startsWith("#EXTINF:")) {
+                val num = t.substringAfter("#EXTINF:").substringBefore(",").toDoubleOrNull()
+                if (num != null) total += num
+            }
+        }
+        return total
+    }
+
+    /** GET 文本，带 UA/Referer */
+    private fun fetchText(url: String): String {
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 10000
+        conn.readTimeout = 10000
+        conn.setRequestProperty("User-Agent", USER_AGENT)
+        conn.setRequestProperty("Referer", url)
+        conn.instanceFollowRedirects = true
         return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
 
-    /** 下载单个分片到本地文件，返回已下载字节数 */
-    private fun downloadSegment(url: String, outFile: File, referer: String): Long {
-        val conn = open(url, referer)
-        var bytes = 0L
-        conn.inputStream.use { input ->
-            outFile.outputStream().use { output ->
-                val buf = ByteArray(64 * 1024)
-                var n = input.read(buf)
-                while (n != -1) {
-                    output.write(buf, 0, n)
-                    bytes += n
-                    n = input.read(buf)
-                }
-            }
-        }
-        return bytes
-    }
-
-    /** 建立带 UA 与超时的连接 */
-    private fun open(url: String, referer: String): HttpURLConnection {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15000
-        conn.readTimeout = 30000
-        conn.setRequestProperty("User-Agent", USER_AGENT)
-        conn.setRequestProperty("Accept", "*/*")
-        conn.setRequestProperty("Referer", referer)
-        conn.setRequestProperty("Origin", originOf(referer))
-        conn.instanceFollowRedirects = true
-        // 检查状态码，非 2xx 直接抛出明确异常，避免后续 inputStream 抛空信息异常
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            throw java.io.IOException("HTTP $code ${conn.responseMessage}")
-        }
-        return conn
-    }
-
-    /** 从 url 提取 origin（协议 + 主机），用于 Origin 头 */
-    private fun originOf(url: String): String {
-        return try {
-            val u = URL(url)
-            "${u.protocol}://${u.host}" + (if (u.port != -1) ":${u.port}" else "")
-        } catch (e: Exception) {
-            ""
+    private fun formatBitrate(bitrate: Long): String {
+        // bit/s -> 可读
+        return when {
+            bitrate >= 1024 * 1024 -> String.format("%.1f Mb/s", bitrate / 1024.0 / 1024.0)
+            bitrate >= 1024 -> String.format("%.0f Kb/s", bitrate / 1024.0)
+            else -> "$bitrate b/s"
         }
     }
 
-    /**
-     * 用 ffmpeg 将本地 ts 分片合并为 mp4。
-     * 通过生成 concat 文件列表避免命令行超长。
-     */
-    private fun mergeToMp4(segments: List<String>, output: String): Boolean {
-        if (segments.isEmpty()) return false
-        if (segments.size == 1) {
-            // 只有一个分片且可能是 mp4 时，直接改名即可；否则仍需转封装
-            val f = File(segments[0])
-            return f.renameTo(File(output)) || runFfmpeg(listOf("-i", segments[0], "-c", "copy", output))
-        }
-
-        val concatFile = File(segments[0]).parentFile?.let { File(it, "concat.txt") } ?: return false
-        concatFile.writeText(
-            segments.joinToString("\n") { "file '${it.replace("'", "'\\''")}'" }
-        )
-        val ok = runFfmpeg(
-            listOf(
-                "-f", "concat", "-safe", "0",
-                "-i", concatFile.absolutePath,
-                "-c", "copy",
-                "-movflags", "+faststart",
-                output
-            )
-        )
-        concatFile.delete()
-        return ok
-    }
-
-    /**
-     * 同步执行 ffmpeg 命令。使用 -y 避免交互卡死。
-     */
-    private fun runFfmpeg(args: List<String>): Boolean {
-        return try {
-            // ffmpeg-kit 的 execute 接收完整命令字符串（不是参数数组）
-            val fullArgs = listOf("-y", "-loglevel", "error") + args
-            val cmd = fullArgs.joinToString(" ") { quoteArg(it) }
-            val rc = com.arthenica.ffmpegkit.FFmpegKit.execute(cmd)
-            rc.returnCode.value == com.arthenica.ffmpegkit.ReturnCode.SUCCESS
-        } catch (e: Throwable) {
-            false
-        }
-    }
-
-    /** 命令行参数加引号，防含空格路径被拆开 */
     private fun quoteArg(arg: String): String {
         return if (arg.contains(" ")) "\"$arg\"" else arg
     }
@@ -282,34 +256,6 @@ class DownloadManager(
         val f = File(dir)
         if (f.exists()) return f.isDirectory
         return f.mkdirs()
-    }
-
-    private fun cleanup(workDir: File) {
-        try {
-            workDir.deleteRecursively()
-        } catch (_: Exception) {
-        }
-    }
-
-    /** 拼装人类可读的错误信息，覆盖 message 为 null 的 IO 异常 */
-    private fun buildErrorMessage(e: Exception): String {
-        return when (e) {
-            is java.io.FileNotFoundException -> "找不到文件或地址无效（404）"
-            is java.net.SocketTimeoutException -> "连接超时"
-            is java.net.UnknownHostException -> "域名解析失败，请检查网络"
-            is java.net.ConnectException -> "连接被拒绝"
-            is java.net.SocketException -> "网络连接中断: ${e.message ?: "未知"}"
-            else -> e.message ?: e.javaClass.simpleName
-        }
-    }
-
-    private fun formatSpeed(bytes: Long, elapsedMs: Long): String {
-        val perSec = bytes.toDouble() / (elapsedMs / 1000.0)
-        return when {
-            perSec >= 1024 * 1024 -> String.format("%.2f MB/s", perSec / 1024 / 1024)
-            perSec >= 1024 -> String.format("%.0f KB/s", perSec / 1024)
-            else -> String.format("%.0f B/s", perSec)
-        }
     }
 
     private fun update(task: DownloadTask, status: DownloadTask.Status, progress: Int, message: String, speed: String? = null) {
