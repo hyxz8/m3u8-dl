@@ -233,12 +233,19 @@ class DownloadManager(
      */
     private fun runFfmpeg(args: List<String>): Boolean {
         return try {
-            val cmd = arrayOf("-y", "-loglevel", "error") + args.toTypedArray()
+            // ffmpeg-kit 的 execute 接收完整命令字符串（不是参数数组）
+            val fullArgs = listOf("-y", "-loglevel", "error") + args
+            val cmd = fullArgs.joinToString(" ") { quoteArg(it) }
             val rc = com.arthenica.ffmpegkit.FFmpegKit.execute(cmd)
             rc.returnCode.value == com.arthenica.ffmpegkit.ReturnCode.SUCCESS
         } catch (e: Throwable) {
             false
         }
+    }
+
+    /** 命令行参数加引号，防含空格路径被拆开 */
+    private fun quoteArg(arg: String): String {
+        return if (arg.contains(" ")) "\"$arg\"" else arg
     }
 
     private fun ensureSaveDir(dir: String): Boolean {
