@@ -105,14 +105,15 @@ object M3u8Parser {
         return regex.find(line)?.groupValues?.getOrNull(1)
     }
 
-    /** 相对地址转绝对地址 */
+    /** 相对地址转绝对地址（用 URI 标准解析，覆盖相对/.././等情形） */
     private fun resolveUrl(segment: String, baseUrl: String): String {
-        if (segment.startsWith("http://") || segment.startsWith("https://")) {
-            return segment
+        return try {
+            java.net.URI(baseUrl).resolve(segment).toString()
+        } catch (e: Exception) {
+            // 兜底：简单拼接
+            if (segment.startsWith("http")) segment
+            else baseUrl.substringBeforeLast('/') + "/" + segment
         }
-        // 去掉 base 末尾的文件名与 query
-        val base = baseUrl.substringBeforeLast('/')
-        return "$base/$segment"
     }
 
     /** 解析 IV 十六进制字符串（形如 0x... 或纯 hex） */

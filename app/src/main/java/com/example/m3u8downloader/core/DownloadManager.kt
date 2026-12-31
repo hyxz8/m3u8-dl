@@ -78,7 +78,13 @@ class DownloadManager(
             update(task, DownloadTask.Status.DOWNLOADING, 0, "解析 m3u8…")
 
             // 2. 拉取并解析 m3u8（含 master 递归）
-            val segments = fetchAndResolveSegments(task.url, workDir, cancel)
+            val segments = try {
+                fetchAndResolveSegments(task.url, workDir, cancel)
+            } catch (e: Exception) {
+                fail(task, "拉取播放列表失败: ${buildErrorMessage(e)}")
+                cleanup(workDir)
+                return@withContext
+            }
             if (cancel.get()) {
                 fail(task, "已取消")
                 return@withContext
@@ -100,7 +106,13 @@ class DownloadManager(
                     return@withContext
                 }
                 val outFile = File(workDir, "seg_${index.toString().padStart(5, '0')}.ts")
-                val bytes = downloadSegment(url, outFile)
+                val bytes = try {
+                    downloadSegment(url, outFile, task.url)
+                } catch (e: Exception) {
+                    fail(task, "下载分片 ${index + 1}/$total 失败: ${buildErrorMessage(e)}")
+                    cleanup(workDir)
+                    return@withContext
+                }
                 downloadedBytes += bytes
 
                 val pct = ((index + 1) * 100 / total).coerceAtMost(100)
@@ -148,7 +160,7 @@ class DownloadManager(
         var depth = 0
         while (depth < 3) { // 最多往下追两级，防空指针/循环
             depth++
-            val text = fetchText(currentUrl)
+            val text = fetchText(currentUrl, url)
             if (cancel.get()) return emptyList()
             val parsed = M3u8Parser.parse(text, currentUrl)
             if (parsed.segmentUrls.isNotEmpty() &&
@@ -166,14 +178,14 @@ class DownloadManager(
     }
 
     /** GET 请求并返回文本，带常见浏览器 headers */
-    private fun fetchText(url: String): String {
-        val conn = open(url)
+    private fun fetchText(url: String, referer: String): String {
+        val conn = open(url, referer)
         return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
 
     /** 下载单个分片到本地文件，返回已下载字节数 */
-    private fun downloadSegment(url: String, outFile: File): Long {
-        val conn = open(url)
+    private fun downloadSegment(url: String, outFile: File, referer: String): Long {
+        val conn = open(url, referer)
         var bytes = 0L
         conn.inputStream.use { input ->
             outFile.outputStream().use { output ->
@@ -190,12 +202,14 @@ class DownloadManager(
     }
 
     /** 建立带 UA 与超时的连接 */
-    private fun open(url: String): HttpURLConnection {
+    private fun open(url: String, referer: String): HttpURLConnection {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 15000
         conn.readTimeout = 30000
         conn.setRequestProperty("User-Agent", USER_AGENT)
         conn.setRequestProperty("Accept", "*/*")
+        conn.setRequestProperty("Referer", referer)
+        conn.setRequestProperty("Origin", originOf(referer))
         conn.instanceFollowRedirects = true
         // 检查状态码，非 2xx 直接抛出明确异常，避免后续 inputStream 抛空信息异常
         val code = conn.responseCode
@@ -203,6 +217,16 @@ class DownloadManager(
             throw java.io.IOException("HTTP $code ${conn.responseMessage}")
         }
         return conn
+    }
+
+    /** 从 url 提取 origin（协议 + 主机），用于 Origin 头 */
+    private fun originOf(url: String): String {
+        return try {
+            val u = URL(url)
+            "${u.protocol}://${u.host}" + (if (u.port != -1) ":${u.port}" else "")
+        } catch (e: Exception) {
+            ""
+        }
     }
 
     /**
